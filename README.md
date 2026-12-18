@@ -115,6 +115,14 @@ AEROVANE_FRONTEND="$PWD/frontend/dist" backend/.venv/bin/gunicorn \
   --chdir backend config.wsgi:application --bind 127.0.0.1:8101 --threads 4
 ```
 
+## Optional forecast Worker
+
+Open-Meteo applies limits per Cloudflare user on Workers. The Worker forwards authenticated forecast requests while Django serves the app and API on Render and manages batching, caching, and retry timing. [Open-Meteo terms](https://open-meteo.com/en/terms)
+
+1. From `forecast-worker/`, run `npx wrangler deploy` on Cloudflare Workers Free.
+2. Store a randomly generated shared token with `npx wrangler secret put AEROVANE_FORECAST_WORKER_TOKEN`.
+3. Set `AEROVANE_FORECAST_WORKER_URL` in Render to the deployed `workers.dev` URL ending in `/v1/forecast`. Set `AEROVANE_FORECAST_WORKER_TOKEN` to the same token, then deploy the Render service.
+
 ## Reviewer Verification
 
 1. Open the sample in both themes. At 30,000 lb the northern route remains eligible. At 30,001 lb it becomes No Travel. Check the central route at 40,000 and 40,001 lb for the Severe escalation.

@@ -12,6 +12,8 @@ MIDDLEWARE = [
 CORS_ALLOWED_ORIGINS = os.getenv(
     "CORS_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173"
 ).split(",")
+AEROVANE_FORECAST_WORKER_URL = os.getenv("AEROVANE_FORECAST_WORKER_URL", "")
+AEROVANE_FORECAST_WORKER_TOKEN = os.getenv("AEROVANE_FORECAST_WORKER_TOKEN", "")
 ROOT_URLCONF = "routing_api.urls"
 CACHES = {
     "default": {"BACKEND": "django.core.cache.backends.locmem.LocMemCache"},

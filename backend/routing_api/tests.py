@@ -2,7 +2,8 @@ from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
 
 from django.core.cache import cache, caches
-from django.test import SimpleTestCase
+from django.test import SimpleTestCase, override_settings
+from requests import Response
 
 from .routing_engine import rank, risk, sample
 from .services import FIELDS, ForecastError, ProviderError, forecasts, normalize_hours
@@ -156,6 +157,33 @@ class EngineTests(SimpleTestCase):
         self.assertEqual(len(data), 51)
         self.assertEqual(get.call_count, 3)
         self.assertEqual(get.call_args.kwargs["longitude"], "50")
+
+    @override_settings(
+        AEROVANE_FORECAST_WORKER_URL="https://aerovane-forecast.example.workers.dev/v1/forecast",
+        AEROVANE_FORECAST_WORKER_TOKEN="test-only-token",
+    )
+    @patch("routing_api.services.requests.get")
+    def test_worker_authentication_and_retry_after(self, get):
+        self.start_weather_mocks()
+        response = Response()
+        response.status_code = 429
+        response.headers["Retry-After"] = "120"
+        get.return_value = response
+
+        with self.assertRaisesRegex(
+            ProviderError, "Weather provider rate limit"
+        ) as error:
+            forecasts([(-105, 40)], self.now, 30)
+
+        self.assertEqual(error.exception.retry_after, "120")
+        self.assertEqual(
+            get.call_args.args[0],
+            "https://aerovane-forecast.example.workers.dev/v1/forecast",
+        )
+        self.assertEqual(
+            get.call_args.kwargs["headers"]["Authorization"], "Bearer test-only-token"
+        )
+        self.assertFalse(get.call_args.kwargs["allow_redirects"])
 
     def test_precipitation_units_and_showers(self):
         times = ["2026-12-18T01:00"]

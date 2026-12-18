@@ -8,6 +8,7 @@ from math import ceil, isfinite
 from urllib.parse import urlsplit
 
 import requests
+from django.conf import settings
 from django.core.cache import cache, caches
 
 from .routing_engine import miles, rank, sample
@@ -56,20 +57,25 @@ class ProviderError(Exception):
             super().__init__(f"{provider} provider unavailable. Please retry.")
 
 
-def get(url, **params):
+def get(url, *, bearer_token="", **params):
     host = urlsplit(url).hostname
     provider = {
         "nominatim.openstreetmap.org": "Geocoding",
         "router.project-osrm.org": "Routing",
         "api.open-meteo.com": "Weather",
     }.get(host, "Upstream")
+    headers = {
+        "User-Agent": "AerovaneRoutePlanner/1.0 (+https://github.com/gauravk16in/aerovane)"
+    }
+    if bearer_token:
+        provider = "Weather"
+        headers["Authorization"] = f"Bearer {bearer_token}"
     try:
         response = requests.get(
             url,
             params=params,
-            headers={
-                "User-Agent": "AerovaneRoutePlanner/1.0 (+https://github.com/gauravk16in/aerovane)"
-            },
+            headers=headers,
+            allow_redirects=not bearer_token,
             timeout=18,
         )
         if (
@@ -221,6 +227,11 @@ def retry_delay(retry_after):
 
 def forecast_batch(chunk, days, expected_times):
     global _weather_next_request, _weather_retry_at
+    worker_url = settings.AEROVANE_FORECAST_WORKER_URL
+    worker_token = settings.AEROVANE_FORECAST_WORKER_TOKEN
+    if bool(worker_url) != bool(worker_token):
+        logger.error("The forecast Worker requires both a URL and a bearer token.")
+        raise ForecastError("Weather provider configuration is incomplete.")
     now = time.monotonic()
     if now < _weather_retry_at:
         raise ProviderError("Weather", 429, str(ceil(_weather_retry_at - now)))
@@ -230,7 +241,8 @@ def forecast_batch(chunk, days, expected_times):
     _weather_next_request = time.monotonic() + len(chunk) / WEATHER_LOCATIONS_PER_SECOND
     try:
         data = get(
-            "https://api.open-meteo.com/v1/forecast",
+            worker_url or "https://api.open-meteo.com/v1/forecast",
+            bearer_token=worker_token,
             latitude=",".join(str(y) for x, y in chunk),
             longitude=",".join(str(x) for x, y in chunk),
             hourly=",".join(FIELDS),
