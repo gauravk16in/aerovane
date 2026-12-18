@@ -23,7 +23,7 @@ Aerovane is a React and Django REST Framework dashboard for comparing highway co
 
 ### Batch weather requests across the corridor
 
-Three 500-mile routes sampled every 10 miles produce about 150 checkpoints. [`services.py`](backend/routing_api/services.py) deduplicates shared locations and requests weather for up to 50 coordinate pairs per call. The 15-minute in-memory corridor cache keys on origin, destination, departure hour, and sampling interval. Load changes can reuse those forecasts and recalculate risk locally on the backend.
+Three 500-mile routes sampled every 10 miles produce about 150 checkpoints. Django deduplicates shared locations, caches each successful batch for 15 minutes, and fetches only missing checkpoints in batches of up to 50. Batches run one at a time and are paced by the number of locations. After an Open-Meteo rate limit, Django serves cached forecasts and returns `503` with `Retry-After` for requests that need fresh data. The separate corridor cache lets load changes recalculate risk locally without resampling routes. [`services.py`](backend/routing_api/services.py)
 
 ### Keep checkpoint ETAs and forecast playback separate
 
@@ -123,7 +123,7 @@ AEROVANE_FRONTEND="$PWD/frontend/dist" backend/.venv/bin/gunicorn \
 
 ## Future Roadmap & Domain Notes
 
-- **Shared Redis cache.** Share forecast batches across workers, reuse overlapping departure windows, and measure recalculation latency.
+- **Shared Redis cache.** Reuse forecasts across workers and service restarts, and measure recalculation latency.
 - **Departure-time optimization.** Compare later departures over a 1–12 hour window and show the trade-off between delaying and taking a longer route.
 - **Lateral wind estimates.** Use road bearing and wind direction to calculate the crosswind component as `speed × |sin(wind direction − road bearing)|`.
 - **Truck constraints and vehicle dynamics.** Add clearance, hazmat, and hours-of-service constraints. Calibrate wind sensitivity for empty trailers and downhill braking penalties for loaded vehicles using appropriate vehicle data.

@@ -2,18 +2,25 @@ import hashlib
 import logging
 import threading
 import time
-from datetime import datetime, timezone, timedelta
+from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
 from math import ceil, isfinite
 from urllib.parse import urlsplit
 
 import requests
-from django.core.cache import cache
+from django.core.cache import cache, caches
 
-from .routing_engine import sample, miles, rank
+from .routing_engine import miles, rank, sample
 
 logger = logging.getLogger(__name__)
 _lock = threading.Lock()
 _last_request = 0
+_weather_lock = threading.Lock()
+_weather_next_request = 0
+_weather_retry_at = 0
+WEATHER_BATCH_SIZE = 50
+WEATHER_LOCATIONS_PER_SECOND = 8
+WEATHER_DEFAULT_BACKOFF = 60
 FIELDS = [
     "wind_speed_10m",
     "rain",
@@ -180,9 +187,48 @@ def forecasts(locations, departure, duration):
         (start + timedelta(hours=hour)).strftime("%Y-%m-%dT%H:%M")
         for hour in range(days * 24)
     ]
-    result = {}
-    for i in range(0, len(locations), 50):
-        chunk = locations[i : i + 50]
+    weather_cache = caches["weather"]
+    tokens = {point: key(start.date(), point) for point in locations}
+    with _weather_lock:
+        cached = weather_cache.get_many(tokens.values())
+        result = {
+            point: cached[token]
+            for point, token in tokens.items()
+            if token in cached and len(cached[token]) >= len(expected_times)
+        }
+        missing = [point for point in tokens if point not in result]
+        for i in range(0, len(missing), WEATHER_BATCH_SIZE):
+            chunk = missing[i : i + WEATHER_BATCH_SIZE]
+            batch = forecast_batch(chunk, days, expected_times)
+            weather_cache.set_many(
+                {tokens[point]: hours for point, hours in batch.items()}
+            )
+            result.update(batch)
+    return start, result
+
+
+def retry_delay(retry_after):
+    if retry_after:
+        if retry_after.isdecimal():
+            return int(retry_after)
+        try:
+            retry_at = parsedate_to_datetime(retry_after)
+            return max(0, ceil(retry_at.timestamp() - time.time()))
+        except (ValueError, TypeError, OverflowError):
+            pass
+    return WEATHER_DEFAULT_BACKOFF
+
+
+def forecast_batch(chunk, days, expected_times):
+    global _weather_next_request, _weather_retry_at
+    now = time.monotonic()
+    if now < _weather_retry_at:
+        raise ProviderError("Weather", 429, str(ceil(_weather_retry_at - now)))
+    wait = _weather_next_request - now
+    if wait > 0:
+        time.sleep(wait)
+    _weather_next_request = time.monotonic() + len(chunk) / WEATHER_LOCATIONS_PER_SECOND
+    try:
         data = get(
             "https://api.open-meteo.com/v1/forecast",
             latitude=",".join(str(y) for x, y in chunk),
@@ -193,12 +239,18 @@ def forecasts(locations, departure, duration):
             forecast_days=days,
             timezone="UTC",
         )
-        rows = data if isinstance(data, list) else [data]
-        if len(rows) != len(chunk):
-            raise ForecastError("Incomplete forecast coverage. Try again later.")
-        for point, row in zip(chunk, rows):
-            result[point] = normalize_hours(row, expected_times)
-    return start, result
+    except ProviderError as exc:
+        if exc.status == 429:
+            delay = retry_delay(exc.retry_after)
+            _weather_retry_at = time.monotonic() + delay
+            exc.retry_after = str(delay)
+        raise
+    rows = data if isinstance(data, list) else [data]
+    if len(rows) != len(chunk):
+        raise ForecastError("Incomplete forecast coverage. Try again later.")
+    return {
+        point: normalize_hours(row, expected_times) for point, row in zip(chunk, rows)
+    }
 
 
 def normalize_hours(row, expected_times):

@@ -1,10 +1,11 @@
 from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
 
+from django.core.cache import cache, caches
 from django.test import SimpleTestCase
-from django.core.cache import cache
-from .routing_engine import risk, sample, rank
-from .services import ForecastError, forecasts, normalize_hours, FIELDS
+
+from .routing_engine import rank, risk, sample
+from .services import FIELDS, ForecastError, ProviderError, forecasts, normalize_hours
 
 
 class EngineTests(SimpleTestCase):
@@ -82,9 +83,9 @@ class EngineTests(SimpleTestCase):
         self.assertEqual(result.status_code, 404)
         self.assertIn("error", result.json())
 
-    @patch("routing_api.services.get")
-    def test_weather_batches(self, get):
+    def weather_response(self, _, **params):
         start = self.now.replace(hour=0)
+        n = params["forecast_days"] * 24
         row = dict(
             hourly_units=dict(
                 visibility="ft",
@@ -93,27 +94,68 @@ class EngineTests(SimpleTestCase):
                 showers="inch",
                 snowfall="inch",
             ),
-            hourly={},
-        )
-
-        def forecast_response(_, **params):
-            n = params["forecast_days"] * 24
-            row["hourly"] = {
+            hourly={
                 "time": [
-                    (start + timedelta(hours=h))
-                    .isoformat(timespec="minutes")
-                    .removesuffix("+00:00")
+                    (start + timedelta(hours=h)).strftime("%Y-%m-%dT%H:%M")
                     for h in range(n)
                 ],
                 **{k: [5280 if k == "visibility" else 0] * n for k in FIELDS},
-            }
-            return [row] * 50 if "," in params["latitude"] else row
+            },
+        )
+        count = len(params["latitude"].split(","))
+        return [row] * count if count > 1 else row
 
-        get.side_effect = forecast_response
-        _, data = forecasts([(x, 0) for x in range(51)], self.now, 30)
+    def start_weather_mocks(self):
+        caches["weather"].clear()
+        self.enterContext(patch("routing_api.services._weather_next_request", 0))
+        self.enterContext(patch("routing_api.services._weather_retry_at", 0))
+        clock = self.enterContext(patch("routing_api.services.time"))
+        clock.monotonic.return_value = 100
+        return clock
+
+    @patch("routing_api.services.get")
+    def test_weather_batches(self, get):
+        clock = self.start_weather_mocks()
+        get.side_effect = self.weather_response
+        points = [(x, 0) for x in range(51)]
+        _, data = forecasts(points, self.now, 30)
         self.assertEqual(get.call_count, 2)
+        self.assertEqual(len(get.call_args_list[0].kwargs["longitude"].split(",")), 50)
+        clock.sleep.assert_called_once_with(6.25)
         self.assertIn("showers", get.call_args.kwargs["hourly"].split(","))
         self.assertEqual(data[(50, 0)][0][3], 1)
+        _, overlap = forecasts([points[0], points[-1], (51, 0)], self.now, 30)
+        self.assertEqual(get.call_count, 3)
+        self.assertEqual(get.call_args.kwargs["longitude"], "51")
+        self.assertEqual(overlap[points[0]], data[points[0]])
+
+    @patch("routing_api.services.get")
+    def test_rate_limit_preserves_completed_batches(self, get):
+        clock = self.start_weather_mocks()
+        points = [(x, 0) for x in range(51)]
+
+        def throttle_last_point(url, **params):
+            if params["longitude"] == "50":
+                raise ProviderError("Weather", 429, "120")
+            return self.weather_response(url, **params)
+
+        get.side_effect = throttle_last_point
+        with self.assertRaises(ProviderError):
+            forecasts(points, self.now, 30)
+
+        clock.monotonic.return_value = 110
+        with self.assertRaises(ProviderError) as limited:
+            forecasts(points, self.now, 30)
+        self.assertEqual(limited.exception.retry_after, "110")
+        forecasts(points[:-1], self.now, 30)
+        self.assertEqual(get.call_count, 2)
+
+        clock.monotonic.return_value = 220
+        get.side_effect = self.weather_response
+        _, data = forecasts(points, self.now, 30)
+        self.assertEqual(len(data), 51)
+        self.assertEqual(get.call_count, 3)
+        self.assertEqual(get.call_args.kwargs["longitude"], "50")
 
     def test_precipitation_units_and_showers(self):
         times = ["2026-12-18T01:00"]
