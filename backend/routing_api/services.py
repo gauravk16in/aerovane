@@ -1,0 +1,246 @@
+import hashlib
+import threading
+import time
+from datetime import datetime, timezone, timedelta
+from math import ceil, isfinite
+
+import requests
+from django.core.cache import cache
+
+from .routing_engine import sample, miles, rank
+
+_lock = threading.Lock()
+_last_request = 0
+FIELDS = [
+    "wind_speed_10m",
+    "rain",
+    "showers",
+    "snowfall",
+    "visibility",
+    "wind_direction_10m",
+    "is_day",
+]
+PRECIPITATION_DIVISORS = {
+    "rain": {"inch": 1, "mm": 25.4},
+    "showers": {"inch": 1, "mm": 25.4},
+    "snowfall": {"inch": 1, "cm": 2.54},
+}
+VISIBILITY_DIVISORS = {"ft": 5280, "m": 1609.344, "mi": 1}
+
+
+class ForecastError(Exception):
+    """Open-Meteo returned data we cannot score."""
+
+
+def get(url, **params):
+    response = requests.get(
+        url,
+        params=params,
+        headers={"User-Agent": "AerovaneRoutePlanner/1.0 (local assessment)"},
+        timeout=18,
+    )
+    if (
+        response.status_code == 400
+        and "osrm" in url
+        and response.json().get("code") in ("NoRoute", "NoSegment")
+    ):
+        return {"routes": []}
+    response.raise_for_status()
+    return response.json()
+
+
+def key(*values):
+    return hashlib.sha256(repr(values).encode()).hexdigest()
+
+
+def locate(name):
+    global _last_request
+    token = key("geo", name.casefold())
+    with _lock:
+        cached = cache.get(token)
+        if cached:
+            return cached
+        time.sleep(max(0, 1.05 - time.monotonic() + _last_request))
+        _last_request = time.monotonic()
+        result = get(
+            "https://nominatim.openstreetmap.org/search",
+            q=name,
+            format="jsonv2",
+            limit=1,
+        )
+        if not result:
+            raise LookupError(f"Could not locate {name}. Include a state or country.")
+        loc = [float(result[0]["lon"]), float(result[0]["lat"])]
+        cache.set(token, loc, 86400)
+        return loc
+
+
+def options(a, b):
+    token = key("roads", a, b)
+    cached = cache.get(token)
+    if cached:
+        return cached
+    if miles(a, b) < 0.1:
+        raise ValueError("Choose two distinct locations.")
+    candidates = []
+    for factor in (0, 0.12, -0.12):
+        mid = [
+            (a[0] + b[0]) / 2 + factor * (b[1] - a[1]),
+            (a[1] + b[1]) / 2 - factor * (b[0] - a[0]),
+        ]
+        coords = ";".join(f"{x},{y}" for x, y in ([a, mid, b] if factor else [a, b]))
+        data = get(
+            f"https://router.project-osrm.org/route/v1/driving/{coords}",
+            alternatives="false" if factor else "3",
+            geometries="geojson",
+            overview="full",
+        )
+        if not factor and not data.get("routes"):
+            raise LookupError("No driving routes found between these places.")
+        for item in data.get("routes", []):
+            line = item["geometry"]["coordinates"]
+            if len(line) < 2 or item["duration"] <= 0:
+                continue
+            if any(
+                line == r["line"]
+                or abs(r["meters"] - item["distance"]) < 0.002 * item["distance"]
+                for r in candidates
+            ):
+                continue
+            summary = item["legs"][0].get("summary", "").split(",")[0]
+            candidates.append(
+                dict(
+                    id=len(candidates) + 1,
+                    name=summary or "Driving route",
+                    line=line,
+                    meters=item["distance"],
+                    duration=item["duration"] / 60,
+                )
+            )
+            if len(candidates) == 3:
+                break
+        if len(candidates) == 3:
+            break
+    if not candidates:
+        raise LookupError("No usable routes found.")
+    cache.set(token, candidates, 3600)
+    return candidates
+
+
+def forecasts(locations, departure, duration):
+    start = datetime.now(timezone.utc).replace(
+        hour=0, minute=0, second=0, microsecond=0
+    )
+    days = max(
+        3,
+        ceil(
+            ((departure - start).total_seconds() / 3600 + max(48, duration / 60) + 1)
+            / 24
+        ),
+    )
+    if days > 7:
+        raise ValueError("Choose a departure closer to today.")
+    expected_times = [
+        (start + timedelta(hours=hour)).strftime("%Y-%m-%dT%H:%M")
+        for hour in range(days * 24)
+    ]
+    result = {}
+    for i in range(0, len(locations), 50):
+        chunk = locations[i : i + 50]
+        data = get(
+            "https://api.open-meteo.com/v1/forecast",
+            latitude=",".join(str(y) for x, y in chunk),
+            longitude=",".join(str(x) for x, y in chunk),
+            hourly=",".join(FIELDS),
+            wind_speed_unit="mph",
+            precipitation_unit="inch",
+            forecast_days=days,
+            timezone="UTC",
+        )
+        rows = data if isinstance(data, list) else [data]
+        if len(rows) != len(chunk):
+            raise ForecastError("Incomplete forecast coverage. Try again later.")
+        for point, row in zip(chunk, rows):
+            result[point] = normalize_hours(row, expected_times)
+    return start, result
+
+
+def normalize_hours(row, expected_times):
+    units = row["hourly_units"]
+    hourly = row["hourly"]
+    if hourly["time"] != expected_times:
+        raise ForecastError(
+            "Incomplete or misaligned hourly forecast. Try again later."
+        )
+    if units.get("wind_speed_10m") not in {"mp/h", "mph"}:
+        raise ForecastError("Unsupported wind speed unit in the forecast.")
+    divisors = {}
+    for field, supported in {
+        **PRECIPITATION_DIVISORS,
+        "visibility": VISIBILITY_DIVISORS,
+    }.items():
+        unit = units.get(field)
+        if unit not in supported:
+            raise ForecastError(f"Unsupported {field} unit in the forecast.")
+        divisors[field] = supported[unit]
+
+    if any(len(hourly[field]) != len(expected_times) for field in FIELDS):
+        raise ForecastError("Incomplete forecast coverage. Try again later.")
+    series = []
+    for values in zip(*(hourly[field] for field in FIELDS), strict=True):
+        if not all(
+            isinstance(value, (int, float)) and isfinite(value) for value in values
+        ):
+            raise ForecastError(
+                "Missing weather at a checkpoint. Try an earlier departure."
+            )
+        wind, rain, showers, snow, vis, direction, day = values
+        liquid = rain / divisors["rain"] + showers / divisors["showers"]
+        series.append(
+            (
+                wind,
+                liquid,
+                snow / divisors["snowfall"],
+                vis / divisors["visibility"],
+                direction,
+                day,
+            )
+        )
+    return series
+
+
+def plan(origin, destination, departure, load, interval):
+    departure = departure.astimezone(timezone.utc)
+    if departure.date() < datetime.now(timezone.utc).date():
+        raise ValueError("Select a departure today or later.")
+    token = key(
+        "weather-v2",
+        origin,
+        destination,
+        departure.replace(minute=0, second=0, microsecond=0),
+        interval,
+    )
+    routes = cache.get(token)
+    if not routes:
+        routes = options(locate(origin), locate(destination))
+        unique = {}
+        for r in routes:
+            r["samples"] = sample(r["line"], interval)
+            if len(r["samples"]) < 2:
+                raise LookupError("Route has no travel distance.")
+            unique.update({tuple(loc): None for _, loc in r["samples"]})
+        if len(unique) > 650:
+            raise ValueError(
+                "Too many checkpoints. Choose a larger interval or a shorter trip."
+            )
+        start, series = forecasts(
+            list(unique),
+            departure.replace(minute=59),
+            max(r["duration"] for r in routes),
+        )
+        for r in routes:
+            r.update(
+                start=start, weather=[series[tuple(loc)] for _, loc in r["samples"]]
+            )
+        cache.set(token, routes, 900)
+    return rank(routes, departure, load)
