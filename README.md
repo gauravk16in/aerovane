@@ -2,11 +2,17 @@
 
 Aerovane is a React and Django REST Framework dashboard for comparing highway corridors by forecast conditions, load weight, and travel time. It shows where each route encounters risk and why the recommendation won.
 
-[Watch the 3:49 Loom walkthrough](https://www.loom.com/share/983921a1d5404aca9bafc25d0b8a9553) · [setup](#local-setup--quick-start) · [Scoring and design notes](DESIGN.md)
+**[Open the live demo on Render](https://aerovane.onrender.com/)** · [Watch the 3:49 Loom walkthrough](https://www.loom.com/share/983921a1d5404aca9bafc25d0b8a9553) · [Local setup](#local-setup--quick-start) · [Scoring and design notes](DESIGN.md)
 
 | Day mode | Night mode |
 | --- | --- |
 | ![Aerovane day mode with three sample routes](previews/light.png) | ![Aerovane night mode with an open checkpoint](previews/dark.png) |
+
+## Render Deployment
+
+The React dashboard and Django REST API run together on one free Render web service. The [Dockerfile](Dockerfile) builds the frontend, and Django serves it alongside `POST /api/routes/` on the same origin. Django sends batched Open-Meteo forecast requests through a free Cloudflare Worker. [Open Aerovane](https://aerovane.onrender.com/)
+
+Select **Plan live trip** to run Denver, CO → Salt Lake City, UT with live forecasts. The hosted check returned three distinct routes at 25-mile spacing, and scrubbing to **+48h** preserved the recommendation. The Render service can take longer to respond on its first request after idling.
 
 ## Core Capabilities
 
