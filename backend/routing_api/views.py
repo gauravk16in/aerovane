@@ -3,7 +3,7 @@ from rest_framework import serializers
 from rest_framework.decorators import api_view
 from rest_framework.response import Response
 
-from .services import ForecastError, plan
+from .services import ForecastError, ProviderError, plan
 
 
 class Trip(serializers.Serializer):
@@ -20,7 +20,7 @@ def routes(request):
     trip.is_valid(raise_exception=True)
     try:
         return Response({"routes": plan(**trip.validated_data)})
-    except ForecastError as exc:
+    except (ForecastError, ProviderError) as exc:
         return Response({"error": str(exc)}, status=502)
     except (requests.RequestException, KeyError, IndexError, TypeError):
         return Response(

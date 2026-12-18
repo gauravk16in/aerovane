@@ -1,14 +1,17 @@
 import hashlib
+import logging
 import threading
 import time
 from datetime import datetime, timezone, timedelta
 from math import ceil, isfinite
+from urllib.parse import urlsplit
 
 import requests
 from django.core.cache import cache
 
 from .routing_engine import sample, miles, rank
 
+logger = logging.getLogger(__name__)
 _lock = threading.Lock()
 _last_request = 0
 FIELDS = [
@@ -32,21 +35,43 @@ class ForecastError(Exception):
     """Open-Meteo returned data we cannot score."""
 
 
+class ProviderError(Exception):
+    """An upstream request could not be completed."""
+
+
 def get(url, **params):
-    response = requests.get(
-        url,
-        params=params,
-        headers={"User-Agent": "AerovaneRoutePlanner/1.0 (local assessment)"},
-        timeout=18,
-    )
-    if (
-        response.status_code == 400
-        and "osrm" in url
-        and response.json().get("code") in ("NoRoute", "NoSegment")
-    ):
-        return {"routes": []}
-    response.raise_for_status()
-    return response.json()
+    host = urlsplit(url).hostname
+    provider = {
+        "nominatim.openstreetmap.org": "Geocoding",
+        "router.project-osrm.org": "Routing",
+        "api.open-meteo.com": "Weather",
+    }.get(host, "Upstream")
+    try:
+        response = requests.get(
+            url,
+            params=params,
+            headers={
+                "User-Agent": "AerovaneRoutePlanner/1.0 (+https://github.com/gauravk16in/aerovane)"
+            },
+            timeout=18,
+        )
+        if (
+            response.status_code == 400
+            and host == "router.project-osrm.org"
+            and response.json().get("code") in ("NoRoute", "NoSegment")
+        ):
+            return {"routes": []}
+        response.raise_for_status()
+        return response.json()
+    except requests.RequestException as exc:
+        status = getattr(exc.response, "status_code", None)
+        logger.warning(
+            "Provider request failed: host=%s status=%s error=%s",
+            host,
+            status,
+            type(exc).__name__,
+        )
+        raise ProviderError(f"{provider} provider unavailable. Please retry.") from exc
 
 
 def key(*values):
