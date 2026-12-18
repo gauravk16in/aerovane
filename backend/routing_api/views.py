@@ -20,7 +20,14 @@ def routes(request):
     trip.is_valid(raise_exception=True)
     try:
         return Response({"routes": plan(**trip.validated_data)})
-    except (ForecastError, ProviderError) as exc:
+    except ProviderError as exc:
+        headers = {"Retry-After": exc.retry_after} if exc.retry_after else None
+        return Response(
+            {"error": str(exc)},
+            status=503 if exc.status == 429 else 502,
+            headers=headers,
+        )
+    except ForecastError as exc:
         return Response({"error": str(exc)}, status=502)
     except (requests.RequestException, KeyError, IndexError, TypeError):
         return Response(

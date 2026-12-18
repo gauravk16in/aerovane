@@ -38,6 +38,16 @@ class ForecastError(Exception):
 class ProviderError(Exception):
     """An upstream request could not be completed."""
 
+    def __init__(self, provider, status=None, retry_after=None):
+        self.status = status
+        self.retry_after = retry_after
+        if status == 429:
+            super().__init__(
+                f"{provider} provider rate limit reached. Please try again later."
+            )
+        else:
+            super().__init__(f"{provider} provider unavailable. Please retry.")
+
 
 def get(url, **params):
     host = urlsplit(url).hostname
@@ -65,13 +75,14 @@ def get(url, **params):
         return response.json()
     except requests.RequestException as exc:
         status = getattr(exc.response, "status_code", None)
+        retry_after = exc.response.headers.get("Retry-After") if status == 429 else None
         logger.warning(
             "Provider request failed: host=%s status=%s error=%s",
             host,
             status,
             type(exc).__name__,
         )
-        raise ProviderError(f"{provider} provider unavailable. Please retry.") from exc
+        raise ProviderError(provider, status, retry_after) from exc
 
 
 def key(*values):
